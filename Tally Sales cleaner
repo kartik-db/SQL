@@ -1,0 +1,76 @@
+CREATE VIEW core_container_filter AS
+WITH base AS (
+        SELECT row_seq,
+               Date,
+               Particulars,
+               [Voucher Type],
+               [Voucher No.],
+               [Order No. & Date],-- Clean Quantity
+               CAST (TRIM(REPLACE(UPPER(Quantity), 'NOS', '') ) AS REAL) AS Quantity,-- Clean Rate
+               CAST (TRIM(REPLACE(REPLACE(UPPER(Rate), '/NOS', ''), '/KGS', '') ) AS REAL) AS Rate,
+               Value,
+               CASE
+                   WHEN [Voucher Type] = 'Sales GST' THEN 1
+                   ELSE 0
+               END AS is_header
+          FROM raw_tally_sales
+    ),
+    grp AS (
+        SELECT *,
+               SUM(is_header) OVER (ORDER BY row_seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS voucher_grp
+          FROM base
+    ),
+    filled_header AS (
+        SELECT row_seq,
+               voucher_grp,
+               Particulars,
+               [Voucher Type],
+               Quantity,
+               Rate,
+               Value,
+               MAX(Date) OVER (PARTITION BY voucher_grp ORDER BY row_seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS Date,
+               MAX([Voucher No.]) OVER (PARTITION BY voucher_grp ORDER BY row_seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS [Voucher No.],
+               [Order No. & Date]
+          FROM grp
+    ),
+    customer_fill AS (
+        SELECT *,
+               MAX(CASE
+                       WHEN [Voucher Type] = 'Sales GST' THEN Particulars
+                   END) OVER (PARTITION BY voucher_grp ORDER BY row_seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS [Customer Name]
+          FROM filled_header
+    ),
+    po_fill AS (
+        SELECT Date,
+               [Customer Name],
+               Particulars,
+               [Voucher No.],
+               Quantity,
+               Rate,
+               Value,
+               MAX(CASE
+                       WHEN [Voucher Type] = 'Sales GST' AND
+                            ([Order No. & Date] IS NULL OR
+                             TRIM([Order No. & Date]) = '') THEN 'No PO'
+                       WHEN [Order No. & Date] IS NOT NULL THEN CASE
+                       WHEN INSTR([Order No. & Date], ' ') > 0 THEN SUBSTR([Order No. & Date], 1, INSTR([Order No. & Date], ' ') - 1) 
+                       ELSE [Order No. & Date]
+                   END
+                   END) OVER (PARTITION BY voucher_grp ORDER BY row_seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS PO,
+               [Voucher Type]
+          FROM customer_fill
+    )
+    SELECT Date,
+           "Customer Name",
+           Particulars,
+           "Voucher No.",
+           PO,
+           Quantity,
+           Rate,
+           Value
+      FROM po_fill
+     WHERE TRIM("Voucher Type") = '' AND
+           UPPER(Particulars) NOT LIKE '%GRAND TOTAL%' AND
+           NOT (UPPER(Particulars) LIKE 'FG CB%' OR
+                UPPER(Particulars) LIKE 'FG BOPP%' OR
+                UPPER(Particulars) LIKE 'FG VCI%');
